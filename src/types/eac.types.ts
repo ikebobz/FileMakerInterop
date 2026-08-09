@@ -28,8 +28,8 @@ export interface EacSession {
 }
 
 export interface BulkEacEnrollmentRequest {
-  rvl: number;
-  rvl_date: string;
+  rvl?: number | string | null | undefined;
+  rvl_date?: string | null;
   adherence: string;
   barrier: string[];
   intervention: string[];
@@ -37,7 +37,7 @@ export interface BulkEacEnrollmentRequest {
   eac2_date?: string;
   eac3_date?: string;
   additional_eac_date?: string;
-  rep_vl?: number;
-  rep_vl_date?: string;
+  rep_vl?: number | string | null;
+  rep_vl_date?: string | null;
   hospital_number: string;
 }

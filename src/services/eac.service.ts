@@ -20,19 +20,54 @@ const VIRAL_LOAD_THRESHOLD = 1000;
 const FACILITY_ID = 1759;
 const AUDIT_USER = "NIMR_ETL";
 
-/** Persist string[] as a JSON array in jsonb (e.g. ["foo", "bar"]). */
-function toJsonbStringArray(value: string[] | string | null | undefined): string {
-  if (value == null) return "[]";
-  if (Array.isArray(value)) return JSON.stringify(value);
+/** Treat "", whitespace-only, null, undefined as SQL NULL for date columns. */
+function toNullableDate(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+/** Map missing/empty rvl to SQL NULL (double precision). Avoids Number("") === 0. */
+function toNullableRvl(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+
   if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "" || trimmed.toLowerCase() === "null") return null;
+    const parsed = Number(trimmed);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  if (typeof value === "number") {
+    if (Number.isNaN(value) || value === 0) return null;
+    return value;
+  }
+
+  return null;
+}
+
+/** Persist as jsonb object map: {"0":"item1","1":"item2"} */
+function toJsonbIndexedObject(value: string[] | string | null | undefined): string {
+  if (value == null) return "{}";
+
+  let list: string[] = [];
+  if (Array.isArray(value)) {
+    list = value;
+  } else if (typeof value === "string") {
     try {
       const parsed = JSON.parse(value);
-      return JSON.stringify(Array.isArray(parsed) ? parsed : [value]);
+      if (Array.isArray(parsed)) {
+        list = parsed.map(String);
+      } else {
+        list = [value];
+      }
     } catch {
-      return JSON.stringify([value]);
+      list = [value];
     }
   }
-  return "[]";
+
+  const indexed = Object.fromEntries(list.map((item, idx) => [String(idx), item]));
+  return JSON.stringify(indexed);
 }
 
 export async function enrollIfEligible(patientUuid: string, createdBy: string) {
@@ -111,12 +146,15 @@ async function resolveVisitId(
 async function findEacByPersonAndVlDate(
   client: DbClient,
   personUuid: string,
-  vlDate: string
+  vlDate: string | null
 ): Promise<string | null> {
   const res = await client.query(
     `SELECT uuid FROM hiv_eac
      WHERE person_uuid = $1
-       AND date_of_last_viral_load::date = $2::date
+       AND (
+         ($2::date IS NULL AND date_of_last_viral_load IS NULL)
+         OR date_of_last_viral_load::date = $2::date
+       )
      LIMIT 1`,
     [personUuid, vlDate]
   );
@@ -130,14 +168,16 @@ async function upsertEacCampaign(
   status: string,
   input: Pick<BulkEacEnrollmentRequest, "rvl" | "rvl_date">
 ) {
-  const existingUuid = await findEacByPersonAndVlDate(client, personUuid, input.rvl_date);
+  const rvl = toNullableRvl(input.rvl);
+  const rvlDate = toNullableDate(input.rvl_date);
+  const existingUuid = await findEacByPersonAndVlDate(client, personUuid, rvlDate);
 
   if (existingUuid) {
     const updated = await client.query(
       `
       UPDATE hiv_eac
       SET facility_id = $2,
-          last_viral_load = $3,
+          last_viral_load = $3::double precision,
           visit_id = $4,
           status = $5,
           last_modified_by = $6,
@@ -145,7 +185,7 @@ async function upsertEacCampaign(
       WHERE uuid = $1
       RETURNING *
       `,
-      [existingUuid, FACILITY_ID, input.rvl, visitId, status, AUDIT_USER]
+      [existingUuid, FACILITY_ID, rvl, visitId, status, AUDIT_USER]
     );
     return { row: updated.rows[0], eacUuid: existingUuid as string, updated: true };
   }
@@ -160,15 +200,15 @@ async function upsertEacCampaign(
       last_modified_by, last_modified_date,
       archived, status, visit_id
     )
-    VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7,NOW(),0,$8,$9)
+    VALUES ($1,$2,$3,$4::double precision,$5,$6,NOW(),$7,NOW(),0,$8,$9)
     RETURNING *
     `,
     [
       eacUuid,
       personUuid,
       FACILITY_ID,
-      input.rvl,
-      input.rvl_date,
+      rvl,
+      rvlDate,
       AUDIT_USER,
       AUDIT_USER,
       status,
@@ -206,23 +246,24 @@ async function buildSessionRows(
   const rows: SessionRow[] = [];
 
   const addRow = async (sessionDate: string | undefined, status: string) => {
-    if (!sessionDate) return;
-    const existingUuid = await findSessionByPersonAndDate(client, personUuid, sessionDate);
+    const normalizedDate = toNullableDate(sessionDate);
+    if (!normalizedDate) return;
+    const existingUuid = await findSessionByPersonAndDate(client, personUuid, normalizedDate);
     rows.push({
       uuid: existingUuid ?? randomUUID(),
       visit_id: visitId,
       eac_id: eacId,
       person_uuid: personUuid,
-      session_date: sessionDate,
+      session_date: normalizedDate,
       status,
       exists: existingUuid !== null,
     });
   };
 
-  await addRow(input.eac1_date, "FIRST_EAC");
-  await addRow(input.eac2_date, "SECOND_EAC");
-  await addRow(input.eac3_date, "THIRD_EAC");
-  await addRow(input.additional_eac_date, "FOURTH_EAC");
+  await addRow(input.eac1_date, "FIRST EAC");
+  await addRow(input.eac2_date, "SECOND EAC");
+  await addRow(input.eac3_date, "THIRD EAC");
+  await addRow(input.additional_eac_date, "FOURTH EAC");
 
   return rows;
 }
@@ -232,8 +273,8 @@ async function upsertSessionRow(
   session: SessionRow,
   input: Pick<BulkEacEnrollmentRequest, "adherence" | "barrier" | "intervention">
 ) {
-  const barriers = toJsonbStringArray(input.barrier);
-  const intervention = toJsonbStringArray(input.intervention);
+  const barriers = toJsonbIndexedObject(input.barrier);
+  const intervention = toJsonbIndexedObject(input.intervention);
 
   if (session.exists) {
     const updated = await client.query(
@@ -299,10 +340,54 @@ async function upsertSessionRow(
   return { row: inserted.rows[0], updated: false };
 }
 
+function formatResultReported(value: number | string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+  }
+  if (typeof value === "number") {
+    return Number.isNaN(value) ? null : String(value);
+  }
+  return null;
+}
+
+async function updateLaboratoryViralLoadIndication(
+  client: DbClient,
+  input: Pick<BulkEacEnrollmentRequest, "hospital_number" | "rep_vl_date" | "rep_vl">
+): Promise<number> {
+  const repVlDate = toNullableDate(input.rep_vl_date ?? null);
+  const resultReported = formatResultReported(input.rep_vl);
+
+  if (!repVlDate || !resultReported) {
+    return 0;
+  }
+
+  const res = await client.query(
+    `
+    UPDATE laboratory_test
+    SET viral_load_indication = 302
+    WHERE id IN (
+      SELECT lr.test_id
+      FROM laboratory_result lr
+      INNER JOIN patient_person p ON p.uuid = lr.patient_uuid
+      WHERE p.hospital_number = $1
+        AND lr.date_result_reported::date = $2::date
+        AND lr.result_reported = $3
+    )
+    `,
+    [input.hospital_number, repVlDate, resultReported]
+  );
+
+  return res.rowCount ?? 0;
+}
+
 export async function bulkEnrollCampaign(input: BulkEacEnrollmentRequest) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+
+    const laboratoryTestsUpdated = await updateLaboratoryViralLoadIndication(client, input);
 
     const personRes = await client.query(
       `SELECT uuid FROM patient_person WHERE hospital_number = $1 LIMIT 1`,
@@ -341,6 +426,7 @@ export async function bulkEnrollCampaign(input: BulkEacEnrollmentRequest) {
     await client.query("COMMIT");
 
     return {
+      laboratoryTestsUpdated,
       campaign: eacResult.row,
       campaignUpdated: eacResult.updated,
       sessions: sessionRows,

@@ -42,7 +42,14 @@ export async function remove(req: Request, res: Response) {
 
 export async function bulkEnroll(req: Request, res: Response) {
   try {
-    const result = await eacService.bulkEnrollCampaign(req.body);
+    const { rvl, rvl_date, rep_vl, rep_vl_date, ...rest } = req.body;
+    const result = await eacService.bulkEnrollCampaign({
+      ...rest,
+      rvl: rvl === "" || rvl === undefined || rvl === 0 ? null : rvl,
+      rvl_date: rvl_date === "" || rvl_date === undefined ? null : rvl_date,
+      rep_vl: rep_vl === "" || rep_vl === undefined ? null : rep_vl,
+      rep_vl_date: rep_vl_date === "" || rep_vl_date === undefined ? null : rep_vl_date,
+    });
     return res.status(201).json(result);
   } catch (error: any) {
     return res.status(400).json({ message: error.message });
