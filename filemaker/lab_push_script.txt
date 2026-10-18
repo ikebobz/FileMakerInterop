@@ -1,0 +1,69 @@
+# FileMaker script: "Push Lab Form to LAMIS"
+# Run it after the sample is logged AND every time results are entered or corrected.
+# The API merges each push into the same LAMIS order, so pushing again is always safe.
+# Replace LabResults::/Patients:: field names with yours. Empty result fields are fine.
+
+Set Variable [ $url ; Value: "http://LAMIS-SERVER:3000/api/lab/results" ]   # add "?dry_run=true" to test
+Set Variable [ $apiKey ; Value: "PASTE-LAB_API_KEY-FROM-.env" ]
+
+# Tests requested when the sample was taken (one key per line or comma-separated)
+Set Variable [ $ordered ; Value: List (
+    If ( LabResults::OrderVL = "Yes" ; "viral_load" ) ;
+    If ( LabResults::OrderCD4 = "Yes" ; "cd4" ) ;
+    If ( LabResults::OrderFBC = "Yes" ; "hemoglobin¶wbc¶platelets" ) ;
+    If ( LabResults::OrderChem = "Yes" ; "creatinine¶alt" )
+) ]
+
+Set Variable [ $results ; Value:
+  JSONSetElement ( "{}" ;
+    [ "viral_load.value"           ; LabResults::HIV1ViralLoad    ; JSONString ] ;
+    [ "viral_load.detection_limit" ; LabResults::VLDetectionLimit ; JSONString ] ;   // "<20" "<50" "<400"
+    [ "viral_load.result_date"     ; GetAsText ( LabResults::VLDateReported ) ; JSONString ] ;  // VL often comes back weeks later
+    [ "cd4"                        ; LabResults::CD4Count         ; JSONString ] ;
+    [ "cd4_visitect"               ; LabResults::CD4Visitect      ; JSONString ] ;
+    [ "hemoglobin.value"           ; LabResults::Hemoglobin       ; JSONString ] ;
+    [ "hemoglobin.unit"            ; LabResults::HemoglobinUnit   ; JSONString ] ;
+    [ "wbc"                        ; LabResults::WBC              ; JSONString ] ;
+    [ "platelets"                  ; LabResults::Platelet         ; JSONString ] ;
+    [ "creatinine.value"           ; LabResults::Creatinine       ; JSONString ] ;
+    [ "creatinine.unit"            ; LabResults::CreatinineUnit   ; JSONString ] ;
+    [ "alt"                        ; LabResults::ALT              ; JSONString ] ;
+    [ "hbsag"                      ; LabResults::HBsAg            ; JSONString ] ;
+    [ "hcv_antibody"               ; LabResults::HCVAntibody      ; JSONString ]
+    // ...other fields the same way; GET /api/lab/mappings lists every key
+  )
+]
+
+Set Variable [ $body ; Value:
+  JSONSetElement ( "{}" ;
+    [ "fmp_record_id"   ; LabResults::PrimaryKey               ; JSONString ] ;   // must never change
+    [ "hospital_number" ; Patients::HospitalNumber             ; JSONString ] ;
+    [ "date_of_birth"   ; GetAsText ( Patients::DateOfBirth )  ; JSONString ] ;
+    [ "specimen_date"   ; GetAsText ( LabResults::SpecimenDate ) ; JSONString ] ;
+    [ "specimen_time"   ; GetAsText ( LabResults::SpecimenTime ) ; JSONString ] ;
+    [ "result_date"     ; GetAsText ( LabResults::DateReported ) ; JSONString ] ;  // may be empty until results arrive
+    [ "visit_type"      ; LabResults::VisitType                ; JSONString ] ;
+    [ "tests_ordered"   ; Substitute ( $ordered ; ¶ ; "," )    ; JSONString ] ;
+    [ "lab_staff"       ; LabResults::LaboratoryStaff          ; JSONString ] ;
+    [ "physician"       ; LabResults::PhysicianSignature       ; JSONString ] ;
+    [ "comments"        ; LabResults::OtherComments            ; JSONString ] ;
+    [ "results"         ; $results                             ; JSONObject ]
+  )
+]
+
+Insert from URL [ Select ; With dialog: Off ; Target: $response ; $url ;
+  cURL options: "-X POST --header \"Content-Type: application/json\" --header \"x-api-key: " & $apiKey &
+                "\" --data @$body" ]
+
+If [ JSONGetElement ( $response ; "ok" ) = 1 ]
+    Set Field [ LabResults::LAMIS_Status  ; JSONGetElement ( $response ; "status" ) ]          // PENDING / PARTIAL / COMPLETE
+    Set Field [ LabResults::LAMIS_Pending ; JSONListValues ( $response ; "pending_fields" ) ]
+    Set Field [ LabResults::LAMIS_OrderID ; JSONGetElement ( $response ; "lab_order_id" ) ]
+Else
+    Set Field [ LabResults::LAMIS_Status  ; "ERROR " & JSONGetElement ( $response ; "status" ) ]
+    Set Field [ LabResults::LAMIS_Error   ; JSONGetElement ( $response ; "error" ) & ¶ & JSONGetElement ( $response ; "details" ) ]
+End If
+Commit Records/Requests [ With dialog: Off ]
+
+# Tip: a scheduled script on FileMaker Server can find records where LAMIS_Status <> "COMPLETE"
+# and the result fields were modified since the last push, and run this script for each.

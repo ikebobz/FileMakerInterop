@@ -227,10 +227,10 @@ async function buildSessionRows(client, input, eacId, personUuid, visitId) {
             exists: existingUuid !== null,
         });
     };
-    await addRow(input.eac1_date, "FIRST_EAC");
-    await addRow(input.eac2_date, "SECOND_EAC");
-    await addRow(input.eac3_date, "THIRD_EAC");
-    await addRow(input.additional_eac_date, "FOURTH_EAC");
+    await addRow(input.eac1_date, "FIRST EAC");
+    await addRow(input.eac2_date, "SECOND EAC");
+    await addRow(input.eac3_date, "THIRD EAC");
+    await addRow(input.additional_eac_date, "FOURTH EAC");
     return rows;
 }
 async function upsertSessionRow(client, session, input) {
